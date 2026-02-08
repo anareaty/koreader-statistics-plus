@@ -24,23 +24,19 @@ local C_ = _.pgettext
 local N_ = _.ngettext
 local T = ffiUtil.template
 local YearProgress = require("yearprogress")
+local WeekProgress = require("weekprogress")
 local Utf8Proc = require("ffi/utf8proc")
 local BookStatusWidget = require("ui/widget/bookstatuswidget")
 local ReaderStatus = require("apps/reader/modules/readerstatus")
 local filemanagerutil = require("apps/filemanager/filemanagerutil")
-
+local FileManager = require("apps/filemanager/filemanager")
 
 
 local dbutils = require("dbutils")
-
 local db_location = DataStorage:getSettingsDir() .. "/bookstatistics.sqlite3"
 local statistic_db_location = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
 
-local MAX_PAGETURNS_BEFORE_FLUSH = 50
-local DEFAULT_MIN_READ_SEC = 5
-local DEFAULT_MAX_READ_SEC = 120
 local DEFAULT_CALENDAR_START_DAY_OF_WEEK = 2 -- Monday
-local DEFAULT_CALENDAR_NB_BOOK_SPANS = 3
 local DEFAULT_YEARLY_BOOK_GOAL = 20
 
 
@@ -53,32 +49,14 @@ local DEFAULT_YEARLY_BOOK_GOAL = 20
 local BookStatistics = Widget:extend{
     name = "bookstatistics",
     is_doc_only = false,
-    curr_page = 0,
-    id_curr_book = nil,
     is_enabled = nil,
-    convert_to_db = nil, -- true when migration to DB has been done
-    pageturn_count = 0,
-    mem_read_time = 0,
-    mem_read_pages = 0,
-    book_read_pages = 0,
-    book_read_time = 0,
-    avg_time = nil,
-    page_stat = nil, -- Dictionary, indexed by page (hash), contains a list (array) of { timestamp, duration } tuples.
     data = nil, -- table
-    doc_md5 = nil,
 }
 
 
 BookStatistics.default_settings = {
-    min_sec = DEFAULT_MIN_READ_SEC,
-    max_sec = DEFAULT_MAX_READ_SEC,
-    freeze_finished_books = false,
     is_enabled = true,
-    convert_to_db = nil,
     calendar_start_day_of_week = DEFAULT_CALENDAR_START_DAY_OF_WEEK,
-    calendar_nb_book_spans = DEFAULT_CALENDAR_NB_BOOK_SPANS,
-    calendar_show_histogram = true,
-    calendar_browse_future_months = false,
     color = false,
     yearly_book_goal = DEFAULT_YEARLY_BOOK_GOAL,
 }
@@ -90,8 +68,9 @@ BookStatistics.default_settings = {
 
 
 function BookStatistics:onDispatcherRegisterActions()
-    print("nothing")
-    -- Dispatcher:registerAction("helloworld_action", {category="none", event="HelloWorld", title=_("Hello World"), general=true,})
+    Dispatcher:registerAction("year_progress", {category="none", event="ShowYearProgress", title=_("Yearly progress"), general=true,})
+    Dispatcher:registerAction("week_progress", {category="none", event="ShowWeekProgress", title=_("Weekly progress"), general=true,})
+    Dispatcher:registerAction("finished_books_list", {category="none", event="ShowBookList", title=_("Finished books list"), general=true,})
 end
 
 
@@ -114,12 +93,9 @@ function BookStatistics:init()
     self.color = self:useColorRendering()
     self.settings = G_reader_settings:readSetting("bookstatistics", self.default_settings)
     dbutils.checkInitDatabase()
-    
     self:updateMonthlyStats()
-
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
-
 end
 
 
@@ -147,14 +123,14 @@ function BookStatistics:addToMainMenu(menu_items)
 
     if self.document and not self.document.is_pic then
         table.insert(statistic_menu_items, {
-            text = "Настройки текущей книги",
+            text = _("Current book settings"),
             sub_item_table = self:genCurrentBookSettingsSubItemTable(),
             separator = true,
         })
     end
 
     table.insert(statistic_menu_items, {
-        text = "Прочитанные книги",
+        text = _("Finished books"),
         keep_menu_open = true,
         callback = function()
             self:onShowBookList()
@@ -162,27 +138,57 @@ function BookStatistics:addToMainMenu(menu_items)
     })
 
     table.insert(statistic_menu_items, {
-        text = "Годовой прогресс прочитанного",
+        text = _("Yearly progress"),
         keep_menu_open = true,
         callback = function()
-            if self.ui.doc_settings ~= nil then
-                self.ui.doc_settings:flush()
-            end
-            local year = tonumber(os.date("%Y", os.time()))
-            UIManager:show(YearProgress:new{
-                year = year,
-                main = self
-            })
+            self:onShowYearProgress()
+        end,
+    })
+
+
+    table.insert(statistic_menu_items, {
+        text = _("Weekly progress"),
+        keep_menu_open = true,
+        callback = function()
+            self:onShowWeekProgress()
         end,
     })
 
     
     menu_items.bookstatistics = {
-        text = "Дополнительная статистика",
+        text = _("Book statistics"),
         sorting_hint = "tools",
         sub_item_table = statistic_menu_items,
     }
 end
+
+
+
+
+function BookStatistics:onShowYearProgress()
+    if self.ui.doc_settings ~= nil then
+        self.ui.doc_settings:flush()
+    end
+    local year = tonumber(os.date("%Y", os.time()))
+    UIManager:show(YearProgress:new{
+        year = year
+    })
+end
+
+
+function BookStatistics:onShowWeekProgress()
+    if self.ui.doc_settings ~= nil then
+        self.ui.doc_settings:flush()
+    end
+
+    UIManager:show(WeekProgress:new{
+        week_diff = 0
+    })
+end
+
+
+
+
 
 
 function BookStatistics:genSettingsSubItemTable()
@@ -191,7 +197,7 @@ function BookStatistics:genSettingsSubItemTable()
             text_func = function()
                 local year = tonumber(os.date("%Y", os.time()))
                 local goal = tonumber(dbutils.getYearlyGoal(year))
-                return T("Установить цель на этот год: %1 книг", goal)
+                return _("Set the goal for this year: ") .. T(N_("1 book", "%1 books", goal), goal)
             end,
             callback = function(touchmenu_instance)
                 local year = tonumber(os.date("%Y", os.time()))
@@ -203,8 +209,8 @@ function BookStatistics:genSettingsSubItemTable()
                     value_max = 300,
                     default_value  = DEFAULT_YEARLY_BOOK_GOAL,
                     ok_text = _("Set"),
-                    title_text =  "Хочу прочитать за год",
-                    info_text = "Установить цель, сколько книг я хочу прочитать за этот год.",
+                    title_text =  _("Yearly goal"),
+                    info_text = _("Set how many books you want to read this year."),
                     callback = function(spin)
                         goal = spin.value
                         dbutils.setYearlyGoal(year, goal)
@@ -217,7 +223,7 @@ function BookStatistics:genSettingsSubItemTable()
     }
 
     table.insert(sub_item_table, {
-        text = "Обновить месячную статистику страниц",
+        text = _("Update monthly pages statistics"),
         keep_menu_open = true,
         callback = function()
             self:rewriteMonthlyStats()
@@ -240,7 +246,7 @@ function BookStatistics:genCurrentBookSettingsSubItemTable()
         local isIgnored = dbutils.getIgnoreMark(self.data)
         
         table.insert(sub_item_table, {
-            text = "Не учитывать книгу в прочитанном",
+            text = _("Don't count this book in finished books statistic"),
             checked_func = function() return dbutils.getIgnoreMark(self.data) == 1 end,
             keep_menu_open = true,
             callback = function()
@@ -253,7 +259,7 @@ function BookStatistics:genCurrentBookSettingsSubItemTable()
         
 
         table.insert(sub_item_table, {
-            text = "Установить дату прочтения",
+            text = _("Set finished date"),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
                 local now_t = os.date("*t")
@@ -284,16 +290,16 @@ function BookStatistics:genCurrentBookSettingsSubItemTable()
 
 
         table.insert(sub_item_table, {
-            text = "Удалить отметку прочтения",
+            text = _("Delete finished date"),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
                 UIManager:show(ConfirmBox:new{
-                    text = "Удалить отметку прочтения",
+                    text = _("Delete finished date"),
                     cancel_text = _("Cancel"),
                     cancel_callback = function()
                         return
                     end,
-                    ok_text = "Удалить",
+                    ok_text = _("Delete"),
                     ok_callback = function()
                         dbutils.deleteLastCompletionMark(self.data)
                         self:setBookUnread()
@@ -311,16 +317,16 @@ function BookStatistics:genCurrentBookSettingsSubItemTable()
 
 
         table.insert(sub_item_table, {
-            text = "Перечитать книгу заново",
+            text = _("Reread the book again"),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
                 UIManager:show(ConfirmBox:new{
-                    text = "Начать новую сессию для данной книги? После прочтения она заново добавится в историю прочитанного.",
+                    text = _("Do you want to start a new reading session for this book? This would allow it to be counted in the finished books statistics again."),
                     cancel_text = _("Cancel"),
                     cancel_callback = function()
                         return
                     end,
-                    ok_text = "Перечитать",
+                    ok_text = _("Reread"),
                     ok_callback = function()
                         self:addNewBookReading(self.data)
                         self:setBookUnread()
@@ -338,11 +344,11 @@ function BookStatistics:genCurrentBookSettingsSubItemTable()
         
 
         table.insert(sub_item_table, {
-            text = "Отменить перечитывание книги",
+            text = _("Cancel rereading the book"),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
                 UIManager:show(ConfirmBox:new{
-                    text = "Удалить последнюю сесию для данной книги? Книга больше не будет заново добавляться в прочитанные.",
+                    text = _("Do you want to delete the last reading session for this book? The book will not be allowed to be counted in finished books statistics again."),
                     cancel_text = _("Cancel"),
                     cancel_callback = function()
                         return
@@ -389,66 +395,6 @@ end
 
 
 
-
-
-
-
-
-
-
-
-
-function BookStatistics:createDB(conn)
-
-    -- Make it WAL, if possible
-    if Device:canUseWAL() then
-        conn:exec("PRAGMA journal_mode=WAL;")
-    else
-        conn:exec("PRAGMA journal_mode=TRUNCATE;")
-    end
-
-    conn:exec([[
-        CREATE TABLE IF NOT EXISTS book_completed
-            (
-                id integer PRIMARY KEY autoincrement,
-                read_count integer NOT NULL DEFAULT 1,
-                completed integer NOT NULL DEFAULT 0,
-                completed_ts integer NOT NULL DEFAULT 0,
-                ignore integer NOT NULL DEFAULT 0,
-                title text,
-                authors text,
-                path text,
-                pages integer NOT NULL DEFAULT 0
-
-            );
-    ]])
-
-    conn:exec([[
-        CREATE TABLE IF NOT EXISTS year_goal
-            (
-                year integer PRIMARY KEY,
-                goal integer
-            );
-    ]])
-
-    conn:exec([[
-        CREATE TABLE IF NOT EXISTS month_statistics
-            (
-                id integer PRIMARY KEY autoincrement,
-                year integer,
-                month integer,
-                pages_read integer NOT NULL DEFAULT 0,
-                time_reading integer NOT NULL DEFAULT 0
-            );
-    ]])
-
-    
-
-end
-
-
-
-
 -- Извленкаем данные о страницах и времени из плагина статистики и сохраняем данные за месяц, если они отсутствуют.
 -- Мы хотим сохранить подсчитанные данные вместо того, чтобы считать их каждый раз заново, чтобы ускорить загрузку трекеров.
 
@@ -476,7 +422,9 @@ function BookStatistics:updateMonthlyStats()
         -- Статистика пустая, нужно обновить всё
         --UIManager:show(InfoMessage:new{text = "Статистика пустая", timeout = 10 })
         local result_months = dbutils.getMonthStatisticsBeforeDate(current_month_start)
-        dbutils.saveCalculatedMonthStats(result_months)
+        if result_months ~= nil then
+            dbutils.saveCalculatedMonthStats(result_months)
+        end
     else
         
         if last_existing_month ~= prev_month or last_existing_year ~= prev_month_year then
@@ -492,7 +440,10 @@ function BookStatistics:updateMonthlyStats()
 
             local first_not_existing_ts = os.time{year=tonumber(first_not_existing_year), month=tonumber(first_not_existing_month), day=1, hour=0, min=0 }
             local result_months = dbutils.getMonthStatisticsBetweenDates(first_not_existing_ts, current_month_start)
-            dbutils.saveCalculatedMonthStats(result_months)
+            if result_months ~= nil then
+                dbutils.saveCalculatedMonthStats(result_months)
+            end
+            
         end
     end
 end
@@ -512,7 +463,6 @@ function BookStatistics:rewriteMonthlyStats()
     local result_months = dbutils.getMonthStatisticsBeforeDate(current_month_start)
     dbutils.clearMonthStatisticsDB()
     dbutils.saveCalculatedMonthStats(result_months)
-    --UIManager:show(InfoMessage:new{text = "Статистика обновлена", timeout = 10 })
 end
 
 
@@ -573,12 +523,23 @@ end
 
 
 
-function BookStatistics:setBookUnread()
-    local summary = self.ui.doc_settings:readSetting("summary")
+function BookStatistics:setBookUnread(path)
+
+    local doc_settings
+
+    if path then
+        doc_settings = DocSettings:open(path)
+    else
+        doc_settings = self.ui.doc_settings
+    end
+
+
+
+    local summary = doc_settings:readSetting("summary")
     if summary ~= nil then
         summary.status = "reading"
     end
-    self.ui.doc_settings:saveSetting("summary", summary)
+    doc_settings:saveSetting("summary", summary)
 
 end
 
@@ -594,7 +555,6 @@ end
 
 function BookStatistics:onShowBookList()
 
-    local showIgnored = true
     local month_kv
 
     local columns = dbutils.getBookCompleteColumns()
@@ -640,9 +600,9 @@ function BookStatistics:onShowBookList()
         local ignore_text = ""
 
         if book["ignore"] == 1 then
-            ignore_text = "☑ Не учитывать книгу в прочитанном"
+            ignore_text = "☑ " .. _("Don't count this book in finished books statistic")
         else
-            ignore_text = "☐ Не учитывать книгу в прочитанном"
+            ignore_text = "☐ " .. _("Don't count this book in finished books statistic")
         end
 
         table.insert(buttons, {{
@@ -658,14 +618,14 @@ function BookStatistics:onShowBookList()
 
 
 
-        local set_date_text = "Установить дату прочтения"
+        local set_date_text = _("Set finished date")
 
 
         if numOfSessions > 1 then
-            set_date_text = "Установить дату прочтения для текущей сессии"
+            set_date_text = _("Set finished date for the ongoing session")
 
             table.insert(buttons, {{
-                text = "Установить дату прочтения для выбранной сессии",
+                text = _("Set finished date for the selected session"),
                 avoid_text_truncation = true,
                 menu_style = true,
                 callback = function() 
@@ -740,20 +700,20 @@ function BookStatistics:onShowBookList()
 
 
         table.insert(buttons, {{
-            text = "Удалить отметку прочтения",
+            text = _("Delete finished date"),
             avoid_text_truncation = true,
             menu_style = true,
             callback = function()
                 UIManager:show(ConfirmBox:new{
-                    text = "Удалить отметку прочтения",
+                    text = _("Delete finished date"),
                     cancel_text = _("Cancel"),
                     cancel_callback = function()
                         return
                     end,
-                    ok_text = "Удалить",
+                    ok_text = _("Delete"),
                     ok_callback = function()
                         dbutils.deleteLastCompletionMark(book)
-                        self:setBookUnread()
+                        self:setBookUnread(book.path)
                         UIManager:close(self.kv)
                         self:onShowBookList()
                     end
@@ -767,20 +727,20 @@ function BookStatistics:onShowBookList()
 
 
         table.insert(buttons, {{
-            text = "Перечитать книгу заново",
+            text = _("Reread the book again"),
             avoid_text_truncation = true,
             menu_style = true,
             callback = function() 
                 UIManager:show(ConfirmBox:new{
-                    text = "Начать новую сессию для данной книги? После прочтения она заново добавится в историю прочитанного.",
+                    text = _("Do you want to start a new reading session for this book? This would allow it to be counted in the finished books statistics again."),
                     cancel_text = _("Cancel"),
                     cancel_callback = function()
                         return
                     end,
-                    ok_text = "Перечитать",
+                    ok_text = _("Reread"),
                     ok_callback = function()
                         self:addNewBookReading(book)
-                        self:setBookUnread()
+                        self:setBookUnread(book.path)
                         numOfSessions = numOfSessions + 1
                     end
                 }) 
@@ -792,12 +752,12 @@ function BookStatistics:onShowBookList()
 
         if numOfSessions > 1 then
             table.insert(buttons, {{
-                text = "Отменить перечитывание книги",
+                text = _("Cancel rereading the book"),
                 avoid_text_truncation = true,
                 menu_style = true,
                 callback = function() 
                     UIManager:show(ConfirmBox:new{
-                        text = "Удалить последнюю сесию для данной книги? Книга больше не будет заново добавляться в прочитанные.",
+                        text = _("Do you want to delete the last reading session for this book? The book will not be allowed to be counted in finished books statistics again."),
                         cancel_text = _("Cancel"),
                         cancel_callback = function()
                             return
@@ -920,6 +880,7 @@ function BookStatistics:onShowBookList()
         local month_string = datetime.longMonthTranslation[os.date("%B", timestamp)]
         local datestring = os.date("%Y-%m-%d", timestamp)
 
+
         local book_data = {
             ["id"] = id,
             ["title"] = titles[i],
@@ -951,19 +912,29 @@ function BookStatistics:onShowBookList()
 
     local year_pairs = getYearPairs()
 
+
+
+
+
+   
+
     if #year_pairs > 0 then
         self.kv = KeyValuePage:new{
-            title = "Список прочитанных книг",
+            title = _("Finished books list"),
             return_button = true,
             kv_pairs = year_pairs
         }
         UIManager:show(self.kv)
     else
-        UIManager:show(InfoMessage:new{text ="Нет прочитанных книг", timeout = 3 })
+        UIManager:show(InfoMessage:new{text =_("No finished books"), timeout = 3 })
     end
     
     
-    
+ 
+
+
+
+
 
 
 
@@ -987,107 +958,7 @@ end
 
 
 
-function BookStatistics:getYearProgressStats(year)
-    
 
-    local yearlyStats = {
-        year = year,
-        goal = tonumber(dbutils.getYearlyGoal(year)),
-        books = 0,
-        pages = 0,
-        months = {},
-        maxPagesInMonth = 0
-    }
-    local yearlyBooks = 0
-    local yearlyPages = 0
-    local months = {}
-    local maxPagesInMonth = 0
-
-    local now_t = os.date("*t")
-    local current_year = now_t.year
-    local current_month = now_t.month
-    local current_month_start = os.time{year=current_year, month=current_month, day=1, hour=0, min=0 }
-    
-    local current_month_pages = 0
-
-    if year == current_year then
-        current_month_pages = dbutils.getMonthPagesSinceDate(current_month_start)
-    end
-
-
-    
-
-    local conn = SQ3.open(db_location)
-    
-    -- Перебираем месяцы
-    for i = 1, 12 do
-
-        local start_month = os.time{year=year, month=i, day=1, hour=0, min=0 }
-        local end_month
-        if i ~= 12 then
-            end_month = os.time{year=year, month=i + 1, day=1, hour=0, min=0 }
-        else
-            end_month = os.time{year=year + 1, month=1, day=1, hour=0, min=0 }
-        end
-
-        local monthlyStats = {
-            text = datetime.longMonthTranslation[os.date("%B", start_month)],
-            books = 0,
-            pages = 0,
-        }
-        local monthlyBooks = 0
-        local monthlyPages = 0
-
-        -- Извлекаем количество страниц
-
-
-
-        if year == current_year and i == current_month then
-            monthlyPages = current_month_pages
-        else
-            monthlyPages = dbutils.getMonthlyPages(conn, year, i)
-        end
-
-        
-
-        if monthlyPages == nil then
-            monthlyPages = 0
-        end
-        monthlyPages = tonumber(monthlyPages)
-
-        -- Извлекаем количество книг
-
-        local monthlyBooks = dbutils.getMonthlyBooks(conn, start_month, end_month)
-
-        if monthlyBooks == nil then
-            monthlyBooks = 0
-        end
-        monthlyBooks = tonumber(monthlyBooks)
-
-        local month_date = os.date("%Y-%m", start_month)
-
-        monthlyStats.books = monthlyBooks
-        monthlyStats.pages = monthlyPages
-        yearlyBooks = yearlyBooks + monthlyBooks
-        yearlyPages = yearlyPages + monthlyPages
-        table.insert(months, i, monthlyStats)
-
-        if monthlyPages > maxPagesInMonth then
-            maxPagesInMonth = monthlyPages
-        end
-    end
-
-    conn:close()
-
-    
-
-    yearlyStats.books = yearlyBooks
-    yearlyStats.pages = yearlyPages
-    yearlyStats.months = months
-    yearlyStats.maxPagesInMonth = maxPagesInMonth
-    return yearlyStats  
-    
-end
 
 
 
@@ -1146,23 +1017,37 @@ ReaderStatus.markBook = function(self, mark_read)
 end
 
 
--- При отметке прочтения из меню в файловом менеджере - ???
+-- При отметке прочтения из меню в файловом менеджере
 
 filemanagerutil.saveSummary_orig = filemanagerutil.saveSummary
 
 filemanagerutil.saveSummary = function(doc_settings_or_file, summary)
     doc_settings_or_file = filemanagerutil.saveSummary_orig(doc_settings_or_file, summary)
 
-    local data = {
-        title = doc_settings_or_file.data.doc_props.title,
-        authors = doc_settings_or_file.data.doc_props.authors,
-        path = doc_settings_or_file:readSetting("doc_path"),
-        pages = doc_settings_or_file:readSetting("doc_pages")
-    }
+    local doc_props = doc_settings_or_file.data.doc_props or doc_settings_or_file:readSetting("doc_props")
+    local path = doc_settings_or_file:readSetting("doc_path")
 
-    if summary.status == "complete" then
-        dbutils.onBookMarkedAsComplete(data)
+    if doc_props == nil and path then
+        doc_props = dbutils.getUnopenedBookData(path)
     end
+
+    local pages = doc_settings_or_file:readSetting("doc_pages")
+    if pages == nil then pages = 0 end
+
+    if doc_props then
+        local data = {
+            title = doc_props.title or "Unknown",
+            authors = doc_props.authors or "N/A",
+            path = path,
+            pages = pages
+        }
+
+        if summary.status == "complete" then
+            dbutils.onBookMarkedAsComplete(data)
+        end
+
+    end
+
     return doc_settings_or_file
 end
 

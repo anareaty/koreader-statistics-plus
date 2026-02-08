@@ -1,6 +1,7 @@
 local Blitbuffer = require("ffi/blitbuffer")
 local Button = require("ui/widget/button")
 local CenterContainer = require("ui/widget/container/centercontainer")
+local DataStorage = require("datastorage")
 local Device = require("device")
 local Font = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
@@ -13,6 +14,7 @@ local LeftContainer = require("ui/widget/container/leftcontainer")
 local LineWidget = require("ui/widget/linewidget")
 local ProgressWidget = require("ui/widget/progresswidget")
 local Size = require("ui/size")
+local SQ3 = require("lua-ljsqlite3/init")
 local TextWidget = require("ui/widget/textwidget")
 local TextBoxWidget = require("ui/widget/textboxwidget")
 local TitleBar = require("ui/widget/titlebar")
@@ -25,7 +27,11 @@ local Screen = Device.screen
 local FFIUtil = require("ffi/util")
 local N_ = _.ngettext
 local T = FFIUtil.template
+local util = require("util")
+local Utf8Proc = require("ffi/utf8proc")
 
+local dbutils = require("dbutils")
+local db_location = DataStorage:getSettingsDir() .. "/bookstatistics.sqlite3"
 
 local LINE_COLOR = Blitbuffer.COLOR_GRAY_9
 local BG_COLOR = Blitbuffer.COLOR_LIGHT_GRAY
@@ -36,7 +42,7 @@ local YearProgress = InputContainer:extend{
 }
 
 function YearProgress:init()
-    self.yearlyStats = self.main:getYearProgressStats(self.year)
+    self.yearlyStats = self:getYearProgressStats(self.year)
 
 
     self.small_font_face = Font:getFace("smallffont")
@@ -108,11 +114,11 @@ function YearProgress:getStatusContent(width)
         align = "left",
         title_bar,
         --VerticalSpan:new{ width = Screen:scaleBySize(self.header_span), height = self.screen_height * (1/25) },
-        self:genSingleHeader("Статистика " .. self.yearlyStats.year),
+        self:genSingleHeader(_("Statistics") .. " " .. self.yearlyStats.year),
         self:genSummaryYear(width),
-        self:genSingleHeader("Прогресс цели"),
+        self:genSingleHeader(_("Goal progress")),
         self:genYearlyProgress(width),
-        self:genSingleHeader("Статистика по месяцам"),
+        self:genSingleHeader(_("Statistics by months")),
         self:genMonthlyStats(),
         self:genFooter(),
     }
@@ -203,11 +209,16 @@ function YearProgress:genMonthlyStats()
     for i = 1, 12 do
          
         local month_string = tostring(self.yearlyStats.months[i].text)
+        
         if month_string == "май" then
             month_string = "Май"
         end
+
+
         if (self.yearlyStats.months[i].pages ~= 0) then
-            month_string = month_string .. " — " .. tostring(self.yearlyStats.months[i].pages) .. " стр."
+            --month_string = month_string .. " — " .. tostring(self.yearlyStats.months[i].pages) .. " стр."
+            local pages_in_month = tostring(self.yearlyStats.months[i].pages)
+            month_string = month_string .. " — " .. T(N_("1 page", "%1 pages", pages_in_month), pages_in_month)
         end
         if (self.yearlyStats.months[i].books ~= 0) then
             local books_in_month = tostring(self.yearlyStats.months[i].books)
@@ -304,7 +315,7 @@ function YearProgress:genFooter()
             width = Screen:scaleBySize(32),
         },
         Button:new{
-            text = "Текущий год",
+            text = _("Current year"),
             callback = function() self:showCurrentYear() end,
             bordersize = 0,
             show_parent = self,
@@ -338,8 +349,7 @@ end
 function YearProgress:showPrevYear()
     UIManager:close(self)
     UIManager:show(self:new{
-        year = self.year - 1 ,
-        main = self.main
+        year = self.year - 1
     })
     return true
 end
@@ -348,8 +358,7 @@ end
 function YearProgress:showNextYear()
     UIManager:close(self)
     UIManager:show(self:new{
-        year = self.year + 1 ,
-        main = self.main
+        year = self.year + 1
     })
     return true
 end
@@ -358,8 +367,7 @@ function YearProgress:showCurrentYear()
     local year = tonumber(os.date("%Y", os.time()))
     UIManager:close(self)
     UIManager:show(self:new{
-        year = year,
-        main = self.main
+        year = year
     })
     return true
 end
@@ -378,7 +386,7 @@ function YearProgress:genYearlyProgress(width)
         return CenterContainer:new{
             dimen = Geom:new{ w = self.screen_width, h = 40 },
             TextWidget:new{
-                text = "Цель на год не выбрана",
+                text = _("Yearly goal is not set"),
                 face = self.small_font_face,
             },
         }
@@ -456,7 +464,7 @@ function YearProgress:genSummaryYear(width)
             dimen = Geom:new{ w = tile_width, h = tile_height },
             TextBoxWidget:new{
                 alignment = "center",
-                text = "Прочитано\nкниг",
+                text = _("Books finished"),
                 face = self.small_font_face,
                 width = tile_width * 0.95,
             },
@@ -466,7 +474,7 @@ function YearProgress:genSummaryYear(width)
             TextBoxWidget:new{
                 alignment = "center",
                 --text = _("Total\ntime"),
-                text = "Цель\n(прочитать книг)",
+                text = _("Goal\n(books to read)"),
                 face = self.small_font_face,
                 width = tile_width * 0.95,
             },
@@ -475,7 +483,7 @@ function YearProgress:genSummaryYear(width)
             dimen = Geom:new{ w = tile_width, h = tile_height },
             TextBoxWidget:new{
                 alignment = "center",
-                text = "Прочитано страниц",
+                text = _("Read pages"),
                 face = self.small_font_face,
                 width = tile_width * 0.95,
             }
@@ -484,7 +492,7 @@ function YearProgress:genSummaryYear(width)
             dimen = Geom:new{ w = tile_width, h = tile_height },
             TextBoxWidget:new{
                 alignment = "center",
-                text = "В среднем\nстраниц в месяц",
+                text = _("Average\npages/month"),
                 face = self.small_font_face,
                 width = tile_width * 0.95,
             }
@@ -584,6 +592,95 @@ YearProgress.onAnyKeyPressed = YearProgress.onClose
 -- used to close and where we then allow any multiswipe to close, allow any
 -- multiswipe to close this widget too.
 YearProgress.onMultiSwipe = YearProgress.onClose
+
+
+
+
+
+
+
+function YearProgress:getYearProgressStats(year)
+    local yearlyStats = {
+        year = year,
+        goal = tonumber(dbutils.getYearlyGoal(year)),
+        books = 0,
+        pages = 0,
+        months = {},
+        maxPagesInMonth = 0
+    }
+    local yearlyBooks = 0
+    local yearlyPages = 0
+    local months = {}
+    local maxPagesInMonth = 0
+    local now_t = os.date("*t")
+    local current_year = now_t.year
+    local current_month = now_t.month
+    local current_month_start = os.time{year=current_year, month=current_month, day=1, hour=0, min=0 }
+    local current_month_pages = 0
+
+    if year == current_year then
+        current_month_pages = dbutils.getMonthPagesSinceDate(current_month_start)
+    end
+
+    local conn = SQ3.open(db_location)
+    
+    -- Перебираем месяцы
+    for i = 1, 12 do
+        local start_month = os.time{year=year, month=i, day=1, hour=0, min=0 }
+        local end_month
+        if i ~= 12 then
+            end_month = os.time{year=year, month=i + 1, day=1, hour=0, min=0 }
+        else
+            end_month = os.time{year=year + 1, month=1, day=1, hour=0, min=0 }
+        end
+
+        local monthlyStats = {
+            text = datetime.longMonthTranslation[os.date("%B", start_month)],
+            books = 0,
+            pages = 0,
+        }
+        local monthlyBooks = 0
+        local monthlyPages = 0
+
+        -- Извлекаем количество страниц
+        if year == current_year and i == current_month then
+            monthlyPages = current_month_pages
+        else
+            monthlyPages = dbutils.getMonthlyPages(conn, year, i)
+        end
+
+        if monthlyPages == nil then
+            monthlyPages = 0
+        end
+        monthlyPages = tonumber(monthlyPages)
+
+        -- Извлекаем количество книг
+        local monthlyBooks = dbutils.getMonthlyBooks(conn, start_month, end_month)
+
+        if monthlyBooks == nil then
+            monthlyBooks = 0
+        end
+        monthlyBooks = tonumber(monthlyBooks)
+        local month_date = os.date("%Y-%m", start_month)
+        monthlyStats.books = monthlyBooks
+        monthlyStats.pages = monthlyPages
+        yearlyBooks = yearlyBooks + monthlyBooks
+        yearlyPages = yearlyPages + monthlyPages
+        table.insert(months, i, monthlyStats)
+
+        if monthlyPages > maxPagesInMonth then
+            maxPagesInMonth = monthlyPages
+        end
+    end
+
+    conn:close()
+
+    yearlyStats.books = yearlyBooks
+    yearlyStats.pages = yearlyPages
+    yearlyStats.months = months
+    yearlyStats.maxPagesInMonth = maxPagesInMonth
+    return yearlyStats  
+end
 
  
 return YearProgress

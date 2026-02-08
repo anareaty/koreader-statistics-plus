@@ -1,11 +1,19 @@
 local SQ3 = require("lua-ljsqlite3/init")
 local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
+local Device = require("device")
 local UIManager = require("ui/uimanager")
 local InfoMessage = require("ui/widget/infomessage")
+local util = require("util")
+local ffiUtil = require("ffi/util")
+local _ = require("gettext")
+local C_ = _.pgettext
+local N_ = _.ngettext
+local T = ffiUtil.template
+
 local db_location = DataStorage:getSettingsDir() .. "/bookstatistics.sqlite3"
 local statistic_db_location = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
-
+local cache_db_location = DataStorage:getSettingsDir() .. "/bookinfo_cache.sqlite3"
 
 local dbutils = {}
 
@@ -17,7 +25,7 @@ function dbutils.checkInitDatabase()
 
     if not conn:exec("PRAGMA table_info('book_completed');") then
         UIManager:show(ConfirmBox:new{
-            text = "Do you want to create an empty database?",
+            text = _("Do you want to create an empty database?"),
             cancel_text = _("Close"),
             cancel_callback = function()
                 return
@@ -25,13 +33,62 @@ function dbutils.checkInitDatabase()
             ok_text = _("Create"),
             ok_callback = function()
                 local conn_new = SQ3.open(db_location)
-                self:createDB(conn_new)
+
+                dbutils.createDB(conn_new)
                 conn_new:close()
                 UIManager:show(InfoMessage:new{text =_("A new empty database has been created."), timeout = 3 })
             end,
         })
     end
     conn:close()
+end
+
+
+
+function dbutils.createDB(conn)
+
+    -- Make it WAL, if possible
+    if Device:canUseWAL() then
+        conn:exec("PRAGMA journal_mode=WAL;")
+    else
+        conn:exec("PRAGMA journal_mode=TRUNCATE;")
+    end
+
+    conn:exec([[
+        CREATE TABLE IF NOT EXISTS book_completed
+            (
+                id integer PRIMARY KEY autoincrement,
+                read_count integer NOT NULL DEFAULT 1,
+                completed integer NOT NULL DEFAULT 0,
+                completed_ts integer NOT NULL DEFAULT 0,
+                ignore integer NOT NULL DEFAULT 0,
+                title text,
+                authors text,
+                path text,
+                pages integer NOT NULL DEFAULT 0
+
+            );
+    ]])
+
+    conn:exec([[
+        CREATE TABLE IF NOT EXISTS year_goal
+            (
+                year integer PRIMARY KEY,
+                goal integer
+            );
+    ]])
+
+    conn:exec([[
+        CREATE TABLE IF NOT EXISTS month_statistics
+            (
+                id integer PRIMARY KEY autoincrement,
+                year integer,
+                month integer,
+                pages_read integer NOT NULL DEFAULT 0,
+                time_reading integer NOT NULL DEFAULT 0
+            );
+    ]])
+
 end
 
 
@@ -117,6 +174,7 @@ function dbutils.onBookMarkedAsComplete(data)
     ]])
     
     if existing_stat == nil then
+
         -- Запись о книге не существует, добавляем новую
         conn:exec([[
             INSERT INTO book_completed
@@ -526,6 +584,37 @@ end
 
 
 
+function dbutils.getDayStatisticsBetweenDates(start_date, end_date)
+    local stat_conn = SQ3.open(statistic_db_location)
+    local result_days = stat_conn:exec(string.format(
+        [[
+            SELECT dates,
+                CAST(count(*) AS text)             AS pages,
+                CAST(sum(sum_duration) AS text)    AS durations,
+                start_time
+            FROM   (
+                        SELECT strftime('%%Y-%%m-%%d', start_time, 'unixepoch', 'localtime')   AS dates,
+                            sum(duration)                                                      AS sum_duration,
+                            start_time
+                        FROM   page_stat
+                        WHERE  start_time BETWEEN %d AND %d
+                        GROUP  BY id_book, page, dates
+                )
+            GROUP  BY dates
+            ORDER  BY dates ASC;
+        ]],
+        start_date, 
+        end_date
+    ))
+    stat_conn:close()
+    return result_days
+end
+
+
+
+
+
+
 
 
 function dbutils.checkLastExistingMonth()
@@ -542,6 +631,77 @@ function dbutils.checkLastExistingMonth()
     conn:close()
     return {last_existing_year, last_existing_month}
 end
+
+
+
+
+
+function dbutils.getUnopenedBookData(filepath)
+    local directory, filename = util.splitFilePathName(filepath)
+    local conn = SQ3.open(cache_db_location)
+    local title, authors = conn:rowexec(string.format(
+        [[
+            SELECT title, authors 
+            FROM bookinfo
+            WHERE directory = "]] .. directory ..[[" AND filename = "]] .. filename .. [[";]]
+    ))
+    conn:close()
+    return {title = title, authors = authors}
+end
+
+
+
+
+function dbutils.getTodayBookData(start_today_time)
+    local conn = SQ3.open(statistic_db_location)
+    local today_pages, today_duration = conn:rowexec(string.format(
+        [[
+            SELECT count(*),
+                sum(sum_duration)
+            FROM    (
+                        SELECT sum(duration)    AS sum_duration
+                        FROM   page_stat
+                        WHERE  start_time >= %d
+                        GROUP  BY id_book, page
+                    );
+        ]], 
+        start_today_time
+    ))
+    conn:close()
+    return today_pages, today_duration
+end
+
+
+
+
+
+
+
+
+
+
+function dbutils.getAllDays()
+    local stat_conn = SQ3.open(statistic_db_location)
+    local result_days = stat_conn:exec([[
+        SELECT DISTINCT date(start_time, 'unixepoch', 'localtime') as days 
+        FROM page_stat 
+        ORDER BY days DESC
+    ]])
+    return result_days
+end
+
+
+
+function dbutils.getAllWeeks()
+    local stat_conn = SQ3.open(statistic_db_location)
+    local result_weeks = stat_conn:exec([[
+        SELECT DISTINCT strftime('%Y-%W', start_time, 'unixepoch', 'localtime') as weeks 
+        FROM page_stat 
+        ORDER BY weeks DESC
+    ]])
+    return result_weeks
+end
+
 
 
 
