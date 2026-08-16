@@ -349,7 +349,8 @@ end
 function YearProgress:showPrevYear()
     UIManager:close(self)
     UIManager:show(self:new{
-        year = self.year - 1
+        year = self.year - 1,
+        ignored_folders = self.ignored_folders
     })
     return true
 end
@@ -358,7 +359,8 @@ end
 function YearProgress:showNextYear()
     UIManager:close(self)
     UIManager:show(self:new{
-        year = self.year + 1
+        year = self.year + 1,
+        ignored_folders = self.ignored_folders
     })
     return true
 end
@@ -367,7 +369,8 @@ function YearProgress:showCurrentYear()
     local year = tonumber(os.date("%Y", os.time()))
     UIManager:close(self)
     UIManager:show(self:new{
-        year = year
+        year = year,
+        ignored_folders = self.ignored_folders
     })
     return true
 end
@@ -655,7 +658,7 @@ function YearProgress:getYearProgressStats(year)
         monthlyPages = tonumber(monthlyPages)
 
         -- Извлекаем количество книг
-        local monthlyBooks = dbutils.getMonthlyBooks(conn, start_month, end_month)
+        local monthlyBooks = dbutils.getMonthlyBooks(conn, start_month, end_month, self.ignored_folders)
 
         if monthlyBooks == nil then
             monthlyBooks = 0

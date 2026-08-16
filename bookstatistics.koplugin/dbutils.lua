@@ -96,12 +96,19 @@ end
 
 function dbutils.getIgnoreMark(data)
     local conn = SQ3.open(db_location)
-    local isIgnored = conn:rowexec(string.format([[
+
+    local smth = conn:prepare([[
         SELECT ignore
         FROM book_completed
-        WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [["
+        WHERE title = ? AND authors = ?
         LIMIT 1;
-    ]]))
+    ]])
+
+    smth:reset():bind(data.title, data.authors)
+    local row = smth:step()
+    local isIgnored = row and row[1]
+
+
     conn:close()
     return isIgnored
 end
@@ -115,11 +122,16 @@ function dbutils.toggleIgnoreMark(isIgnored, data)
         isIgnored = 0
     end
     local conn = SQ3.open(db_location)
-    local isIgnored = conn:rowexec(string.format([[
+
+    local smth = conn:prepare([[
         UPDATE book_completed
-        SET ignore = ]] .. isIgnored .. [[
-        WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [[";
-    ]]))
+        SET ignore = ?
+        WHERE title = ? AND authors = ?
+    ]])
+
+    smth:reset():bind(isIgnored, data.title, data.authors):step()
+
+
     conn:close()
 end
 
@@ -127,13 +139,17 @@ end
 
 function dbutils.deleteLastCompletionMark(data)
     local conn = SQ3.open(db_location)
-    conn:rowexec([[
+
+    local smth = conn:prepare([[
         UPDATE book_completed
         SET completed = 0
-        WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [[" AND completed = 1 AND read_count = (
-            SELECT max(read_count) FROM book_completed WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [["
+        WHERE title = ? AND authors = ? AND completed = 1 AND read_count = (
+            SELECT max(read_count) FROM book_completed WHERE title = ? AND authors = ?
         );
     ]])
+
+    smth:reset():bind(data.title, data.authors, data.title, data.authors):step()
+
     conn:close()
 end
 
@@ -141,11 +157,20 @@ end
 
 function dbutils.getNumOfSessions(data)
     local conn = SQ3.open(db_location)
-    local max_read_count = conn:rowexec(string.format([[
+
+    local smth = conn:prepare([[
         SELECT max(read_count) 
         FROM book_completed 
-        WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [[";
-    ]]))
+        WHERE title = ? AND authors = ?
+    ]])
+
+    smth:reset():bind(data.title, data.authors)
+    local row = smth:step()
+    local max_read_count = row and row[1]
+
+
+
+
     conn:close()
 
     if max_read_count ~= nil then
@@ -164,33 +189,52 @@ function dbutils.onBookMarkedAsComplete(data)
 
     -- Проверить, есть ли запись о книге
     local conn = SQ3.open(db_location)
-    local existing_stat = conn:rowexec([[
+
+    local smth = conn:prepare([[
         SELECT completed
         FROM book_completed
-        WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [[" AND read_count = (
+        WHERE title = ? AND authors = ? AND read_count = (
             SELECT max(read_count) FROM book_completed 
-            WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [["
+            WHERE title = ? AND authors = ?
         );
     ]])
+
+    smth:reset():bind(data.title, data.authors, data.title, data.authors)
+    local row = smth:step()
+    local existing_stat = row and row[1]
     
     if existing_stat == nil then
 
         -- Запись о книге не существует, добавляем новую
-        conn:exec([[
+
+        local smth = conn:prepare([[
             INSERT INTO book_completed
-            VALUES (NULL, 1, 1, ]] .. ts .. [[, 0, "]] .. data.title .. [[", "]] .. data.authors .. [[", "]] .. data.path .. [[", ]] .. data.pages .. [[);
+            VALUES (NULL, 1, 1, ?, 0, ?, ?, ?, ?);
         ]])
+
+        smth:reset()
+            :bind(ts, data.title, data.authors, data.path, data.pages)
+            :step()
 
     elseif existing_stat == 0 then
         -- Статистика завершения для этой книги существует, надо обновить статус и поставить выбранную дату
-        local existing_stat = conn:rowexec(string.format([[
+
+
+        local smth = conn:prepare([[
             UPDATE book_completed
-            SET completed = 1, completed_ts = ]] .. ts .. [[
-            WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [[" AND read_count = (
+            SET completed = 1, completed_ts = ?
+            WHERE title = ? AND authors = ? AND read_count = (
                 SELECT max(read_count) FROM book_completed 
-                WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [["
+                WHERE title = ? AND authors = ?
             );
-        ]]))
+        ]])
+
+        smth:reset()
+            :bind(ts, data.title, data.authors, data.title, data.authors)
+            :step()
+
+
+
     end
     conn:close()
 end
@@ -199,11 +243,25 @@ end
 
 
 
+function dbutils.generateIgnoredFoldersClause(ignored_folders)
+    local clauses = {}
+    for i = 1, #ignored_folders do
+        local escaped_path = string.gsub(ignored_folders[i], "'", "''")
+        table.insert(clauses, [[path NOT LIKE ']] .. escaped_path .. [[%%' ]])
+    end
 
+    local ignored_clause = ""
+    if #clauses > 0 then
+        ignored_clause = [[AND ignore = 0 AND ]] .. table.concat(clauses, [[ AND ]])
+    end
+    return ignored_clause
+end
 
-function dbutils.getBookCompleteColumns()
-    local conn = SQ3.open(db_location)
-    local columns = conn:exec(string.format([[
+function dbutils.getBookCompleteColumns(ignored_folders)
+
+    local ignored_clause = dbutils.generateIgnoredFoldersClause(ignored_folders)
+    
+    local sql = [[
         SELECT 
             CAST(id as text), 
             read_count,
@@ -215,8 +273,94 @@ function dbutils.getBookCompleteColumns()
             CAST(pages as text)
         FROM book_completed 
         WHERE completed = 1
+        ]] .. ignored_clause .. [[
+        
         ORDER  BY completed_ts DESC;
-    ]]))
+    ]]
+
+    local conn = SQ3.open(db_location)
+    local columns = conn:exec(sql)
+    conn:close() 
+    return columns
+end
+
+
+
+
+function dbutils.getAllBookPaths()
+
+    local sql = [[
+        SELECT 
+            CAST(id as text), 
+            title, 
+            authors, 
+            path 
+        FROM book_completed;
+    ]]
+
+    local conn = SQ3.open(db_location)
+    local columns = conn:exec(sql)
+    conn:close() 
+    return columns
+end
+
+
+
+function dbutils.setBookPath(id, new_path)
+    -- Этот метод используется для обработки книг, которые уже были извлечены из БД, так что нам не нужно проверять их существование
+    local conn = SQ3.open(db_location)
+
+    local smth = conn:prepare([[
+        UPDATE book_completed
+        SET path = ?
+        WHERE id = ?
+    ]])
+
+    smth:reset():bind(new_path, id):step()
+
+
+
+
+    conn:close() 
+end
+
+
+
+
+
+
+function dbutils.getBookCompleteColumnsIgnored(ignored_folders)
+
+    local clauses = {}
+    for i = 1, #ignored_folders do
+        local escaped_path = string.gsub(ignored_folders[i], "'", "''")
+        table.insert(clauses, [[path LIKE ']] .. escaped_path .. [[%%' ]])
+    end
+
+    local ignored_clause = ""
+    if #clauses > 0 then
+        ignored_clause = [[ AND ( ignore = 1 OR ]] .. table.concat(clauses, [[ OR ]]) .. [[ ) ]]
+    end
+    
+    local sql = [[
+        SELECT 
+            CAST(id as text), 
+            read_count,
+            completed_ts,
+            ignore,
+            title, 
+            authors, 
+            path, 
+            CAST(pages as text)
+        FROM book_completed 
+        WHERE completed = 1 
+        ]] .. ignored_clause .. [[
+        
+        ORDER  BY completed_ts DESC;
+    ]]
+
+    local conn = SQ3.open(db_location)
+    local columns = conn:exec(sql)
     conn:close() 
     return columns
 end
@@ -264,12 +408,17 @@ end
 
 function dbutils.removeLastBookReading(data)
     local conn = SQ3.open(db_location)
-    conn:rowexec([[
+
+    local smth = conn:prepare([[
         DELETE FROM book_completed
-        WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [[" AND read_count = (
-            SELECT max(read_count) FROM book_completed WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [["
-        );
+        WHERE title = ? AND authors = ? AND read_count = (
+            SELECT max(read_count) FROM book_completed WHERE title = ? AND authors = ?
+        )
     ]])
+
+    smth:reset():bind(data.title, data.authors, data.title, data.authors):step()
+
+
     conn:close()
 end
 
@@ -280,13 +429,16 @@ end
 
 function dbutils.addNewBookReading(data)
     local conn = SQ3.open(db_location)
-    conn:exec([[
+
+    local smth = conn:prepare([[
         INSERT INTO book_completed
         VALUES (NULL, (
             SELECT max(read_count) FROM book_completed 
-            WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [["
-        ) + 1, 0, 0, 0, "]] .. data.title .. [[", "]] .. data.authors .. [[", "]] .. data.path .. [[", ]] .. data.pages .. [[);
+            WHERE title = ? AND authors = ?
+        ) + 1, 0, 0, 0, ?, ?, ?, ?);
     ]])
+
+    smth:reset():bind(data.title, data.authors, data.title, data.authors, data.path, data.pages):step()
     conn:close()
 end
 
@@ -304,14 +456,23 @@ end
 
 function dbutils.bookInCompletedHistory(data)
     local conn = SQ3.open(db_location)
-    local book_completed = conn:rowexec(string.format([[
+
+    local smth = conn:prepare([[
         SELECT completed
         FROM book_completed
-        WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [[" AND read_count = (
+        WHERE title = ? AND authors = ? AND read_count = (
             SELECT max(read_count) FROM book_completed 
-            WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [["
+            WHERE title = ? AND authors = ?
         );
-    ]]))
+    ]])
+
+    smth:reset():bind(data.title, data.authors, data.title, data.authors)
+    local row = smth:step()
+    local book_completed = row and row[1]
+
+
+
+
     conn:close()
 
     if book_completed ~= nil and book_completed ~= 0 then
@@ -334,11 +495,17 @@ function dbutils.updateCompletionDateForSelectedSession(ts, data)
     -- Этот метод используется только из режима просмотра списка прочитанных, поэтому мы можем быть уверены, 
     -- что запись о книге существует, нам не нужно дополнитеьно её проверять
     local conn = SQ3.open(db_location)
-    conn:rowexec(string.format([[
+
+    local smth = conn:prepare([[
         UPDATE book_completed
-        SET completed = 1, completed_ts = ]] .. ts .. [[
-            WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [[" AND read_count = "]] .. data.read_count .. [[";
-    ]]))
+        SET completed = 1, completed_ts = ?
+            WHERE title = ? AND authors = ? AND read_count = ?
+    ]])
+
+    smth:reset():bind(ts, data.title, data.authors, data.read_count):step()
+
+
+
     conn:close() 
 end
 
@@ -348,15 +515,21 @@ end
 
 function dbutils.updateLastSessionCompletionDate(ts, data)
     local conn = SQ3.open(db_location)
-    conn:rowexec(string.format([[
+
+    local smth = conn:prepare([[
         UPDATE book_completed
-        SET completed = 1, completed_ts = ]] .. ts .. [[
-        WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [[" 
+        SET completed = 1, completed_ts = ?
+        WHERE title = ? AND authors = ? 
         AND read_count = (
             SELECT max(read_count) FROM book_completed 
-            WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [["
+            WHERE title = ? AND authors = ?
         );
-    ]]))
+    ]])
+
+    smth:reset():bind(ts, data.title, data.authors, data.title, data.authors):step()
+
+
+
     conn:close() 
 end
 
@@ -369,34 +542,61 @@ function dbutils.setBookCompletionDate(ts, data)
 
     -- Проверить, есть ли запись о книге
     local conn = SQ3.open(db_location)
-    local existing_stat = conn:rowexec([[
+    local title = data.title or ""
+    local authors = data.authors or ""
+    local path = data.path or ""
+    local pages = data.pages or 0
+
+
+
+    local smth = conn:prepare([[
         SELECT completed
         FROM book_completed
-        WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [[" AND read_count = (
+        WHERE title = ? AND authors = ? AND read_count = (
             SELECT max(read_count) FROM book_completed 
-            WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [["
+            WHERE title = ? AND authors = ?
         );
     ]])
+
+    smth:reset():bind(title, authors, title, authors)
+    local row = smth:step()
+    local existing_stat = row and row[1]
+
+
+
     
     if existing_stat == nil then
 
         -- Запись о книге не существует, добавляем новую
-        conn:exec([[
+
+        local smth = conn:prepare([[
             INSERT INTO book_completed
-            VALUES (NULL, 1, 1, ]] .. ts .. [[, 0, "]] .. data.title .. [[", "]] .. data.authors .. [[", "]] .. data.path .. [[", ]] .. data.pages .. [[);
+            VALUES (NULL, 1, 1, ?, 0, ?, ?, ?, ?);
         ]])
+
+        smth:reset()
+            :bind(ts, title, authors, path, pages)
+            :step()
 
     else
 
         -- Статистика завершения для этой книги существует, надо обновить статус и поставить выбранную дату
-        local existing_stat = conn:rowexec(string.format([[
+
+
+        local smth = conn:prepare([[
             UPDATE book_completed
-            SET completed = 1, completed_ts = ]] .. ts .. [[
-            WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [[" AND read_count = (
+            SET completed = 1, completed_ts = ?
+            WHERE title = ? AND authors = ? AND read_count = (
                 SELECT max(read_count) FROM book_completed 
-                WHERE title = "]] .. data.title .. [[" AND authors = "]] .. data.authors .. [["
+                WHERE title = ? AND authors = ?
             );
-        ]]))
+        ]])
+
+        smth:reset()
+            :bind(ts, title, authors, title, authors)
+            :step()
+
+
     end
 
     conn:close()
@@ -566,18 +766,32 @@ end
 
 
 
-function dbutils.getMonthlyBooks(conn, start_month, end_month)
-    local monthlyBooks = conn:rowexec(string.format(
-        [[
-            SELECT COUNT(*)
-            FROM book_completed
-            WHERE completed = 1 AND ignore = 0 AND completed_ts BETWEEN %d AND %d
-        ]], 
+function dbutils.getMonthlyBooks(conn, start_month, end_month, ignored_folders)
+
+    local ignored_clause = dbutils.generateIgnoredFoldersClause(ignored_folders)
+
+    local time_clause = string.format(
+        "AND completed_ts BETWEEN %d AND %d", 
         start_month, 
         end_month
-    ))
+    )
+
+    local sql = [[
+        SELECT COUNT(*)
+        FROM book_completed
+        WHERE completed = 1
+    ]] .. ignored_clause .. [[ AND ignore = 0 ]] .. time_clause
+
+    local monthlyBooks = conn:rowexec(sql)
     return monthlyBooks
 end
+
+
+
+
+
+
+
 
 
 
@@ -639,14 +853,53 @@ end
 function dbutils.getUnopenedBookData(filepath)
     local directory, filename = util.splitFilePathName(filepath)
     local conn = SQ3.open(cache_db_location)
-    local title, authors = conn:rowexec(string.format(
-        [[
+
+    local smth = conn:prepare([[
             SELECT title, authors 
             FROM bookinfo
-            WHERE directory = "]] .. directory ..[[" AND filename = "]] .. filename .. [[";]]
-    ))
+            WHERE directory = ? AND filename = ?
+        ]])
+
+    smth:reset():bind(directory, filename)
+    local row = smth:step()
     conn:close()
+
+    local title = row[1] or ""
+    local authors = row[2] or ""
+
     return {title = title, authors = authors}
+end
+
+
+
+
+
+
+function dbutils.getPathByTitleAndAuthors(title, authors)
+    local conn = SQ3.open(cache_db_location)
+
+
+    local smth = conn:prepare([[
+            SELECT directory, filename 
+            FROM bookinfo
+            WHERE title = ? AND authors = ?
+            LIMIT 1;
+        ]])
+
+    smth:reset():bind(title, authors)
+    local row = smth:step()
+    local directory = row and row[1] or ""
+    local filename = row and row[2]
+
+
+    conn:close()
+
+    local path = nil
+    if directory and filename then
+        path = directory.. filename
+    end
+        
+    return path
 end
 
 

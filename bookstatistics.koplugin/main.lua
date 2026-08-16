@@ -6,6 +6,7 @@ local Device = require("device")
 local Dispatcher = require("dispatcher")
 local DocSettings = require("docsettings")
 local InfoMessage = require("ui/widget/infomessage")
+local InputDialog = require("ui/widget/inputdialog")
 local KeyValuePage = require("ui/widget/keyvaluepage")
 local Math = require("optmath")
 local ReadHistory = require("readhistory")
@@ -30,7 +31,7 @@ local BookStatusWidget = require("ui/widget/bookstatuswidget")
 local ReaderStatus = require("apps/reader/modules/readerstatus")
 local filemanagerutil = require("apps/filemanager/filemanagerutil")
 local FileManager = require("apps/filemanager/filemanager")
-
+local PathChooser = require("ui/widget/pathchooser")
 
 local dbutils = require("dbutils")
 local db_location = DataStorage:getSettingsDir() .. "/bookstatistics.sqlite3"
@@ -59,6 +60,7 @@ BookStatistics.default_settings = {
     calendar_start_day_of_week = DEFAULT_CALENDAR_START_DAY_OF_WEEK,
     color = false,
     yearly_book_goal = DEFAULT_YEARLY_BOOK_GOAL,
+    ignored_folders = {}
 }
 
 
@@ -71,6 +73,7 @@ function BookStatistics:onDispatcherRegisterActions()
     Dispatcher:registerAction("year_progress", {category="none", event="ShowYearProgress", title=_("Yearly progress"), general=true,})
     Dispatcher:registerAction("week_progress", {category="none", event="ShowWeekProgress", title=_("Weekly progress"), general=true,})
     Dispatcher:registerAction("finished_books_list", {category="none", event="ShowBookList", title=_("Finished books list"), general=true,})
+    Dispatcher:registerAction("finished_books_list", {category="none", event="ShowBookListIgnored", title=_("Ignored books list"), general=true,})
 end
 
 
@@ -138,6 +141,14 @@ function BookStatistics:addToMainMenu(menu_items)
     })
 
     table.insert(statistic_menu_items, {
+        text = _("Ignored books"),
+        keep_menu_open = true,
+        callback = function()
+            self:onShowBookListIgnored()
+        end,
+    })
+
+    table.insert(statistic_menu_items, {
         text = _("Yearly progress"),
         keep_menu_open = true,
         callback = function()
@@ -171,7 +182,8 @@ function BookStatistics:onShowYearProgress()
     end
     local year = tonumber(os.date("%Y", os.time()))
     UIManager:show(YearProgress:new{
-        year = year
+        year = year,
+        ignored_folders = self.settings.ignored_folders
     })
 end
 
@@ -232,7 +244,230 @@ function BookStatistics:genSettingsSubItemTable()
     })
 
 
+    table.insert(sub_item_table, {
+        text = _("Update finished books paths"),
+        keep_menu_open = true,
+        callback = function()
+            self:updateBookPaths()
+        end,
+        separator = false,
+    })
+
+
+    table.insert(sub_item_table, {
+        text = _("Ignored folders"),
+        sub_item_table = self:genIgnoredFoldersSubItemTable(),
+    })
+
     return sub_item_table
+end
+
+
+
+
+
+
+
+
+
+
+
+
+
+function BookStatistics:genIgnoredFoldersSubItemTable()
+    local sub_item_table = {}
+
+    self.settings = G_reader_settings:readSetting("bookstatistics", self.default_settings)
+
+    if self.settings.ignored_folders == nil then self.settings.ignored_folders = {} end
+
+    for i, folder in pairs(self.settings.ignored_folders) do
+        table.insert(sub_item_table, {
+            text = folder,
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+
+                local item_table = touchmenu_instance.item_table
+
+                for index, val in pairs(item_table) do
+                    if val.text == folder then
+            
+                        table.remove(touchmenu_instance.item_table, index)
+                        touchmenu_instance:updateItems()
+                        break
+                    end
+                end
+
+
+                
+
+
+
+                for index, val in pairs(self.settings.ignored_folders) do
+                    if val == folder then
+                        self.settings.ignored_folders[index] = nil
+                        break
+                    end
+                end 
+
+
+                -- Перенумеровать индексы
+                local fixed_table = {}
+                local ind = 1
+                for k, v in pairs(self.settings.ignored_folders) do
+                    if v then
+                        fixed_table[ind] = v
+                        ind = ind + 1
+                    end
+                end
+
+                self.settings.ignored_folders = {}
+                for i, v in ipairs(fixed_table) do
+                    self.settings.ignored_folders[i] = v
+                end
+
+                G_reader_settings:saveSetting("bookstatistics", self.settings)
+
+
+                
+
+               
+
+            end,
+            separator = false,
+        })
+    end
+
+
+    table.insert(sub_item_table, 1, {
+        text = _("Add ignored folder"),
+        keep_menu_open = true,
+        callback = function(touchmenu_instance)
+            self:addIgnoredFolder(touchmenu_instance)
+        end,
+        separator = true,
+    })
+
+    return sub_item_table
+end
+
+
+
+
+function BookStatistics:addIgnoredFolder(touchmenu_instance)
+
+    local default_dir = Device.home_dir or lfs.currentdir()
+    if Device:isCervantes() then 
+        default_dir =  "/mnt"
+    elseif Device:isKobo() then
+        default_dir =  "/mnt/onboard"
+    elseif Device:isEmulator() then
+        default_dir = lfs.currentdir()
+    end
+
+    local title_header = _("Select this folder")
+    local current_path = default_dir
+    local default_path = nil
+    local caller_callback = function(path)
+
+
+        local path_exists = false
+        for i, v in pairs(self.settings.ignored_folders) do
+            if v == path then
+                path_exists = true
+            end
+        end
+
+        if path_exists == false then
+            table.insert(self.settings.ignored_folders, path)
+            G_reader_settings:saveSetting("bookstatistics", self.settings)
+            local item_table = touchmenu_instance.item_table
+            local idx = #item_table + 1
+
+            table.insert(touchmenu_instance.item_table, {
+                text = path,
+                keep_menu_open = true,
+                callback = function(touchmenu_instance)
+
+
+                    local item_table = touchmenu_instance.item_table
+    
+                    for index, val in pairs(item_table) do
+                        if val.text == path then
+                            table.remove(touchmenu_instance.item_table, index)
+                            touchmenu_instance:updateItems()
+                            break
+                        end
+                    end
+
+
+
+
+                    
+
+
+
+
+                    for index, val in pairs(self.settings.ignored_folders) do
+                        if val == path then
+                            self.settings.ignored_folders[index] = nil
+                            break
+                        end
+                    end 
+
+                    -- Перенумеровать индексы
+                    local fixed_table = {}
+                    local ind = 1
+                    for k, v in pairs(self.settings.ignored_folders) do
+                        if v then
+                            fixed_table[ind] = v
+                            ind = ind + 1
+                        end
+                    end
+
+                    self.settings.ignored_folders = {}
+                    for i, v in ipairs(fixed_table) do
+                        self.settings.ignored_folders[i] = v
+                    end
+
+                    G_reader_settings:saveSetting("bookstatistics", self.settings)
+
+
+
+                
+
+
+
+    
+                    
+
+
+
+                end,
+                separator = false,
+            })
+            touchmenu_instance:updateItems()
+        end
+
+
+        
+
+
+        
+    end
+
+    
+    local path_chooser = PathChooser:new{
+        path = default_dir,
+        onConfirm = function(new_path)
+            caller_callback(new_path)
+        end,
+    }
+    UIManager:show(path_chooser)
+
+
+
+
 end
 
 
@@ -269,6 +504,8 @@ function BookStatistics:genCurrentBookSettingsSubItemTable()
                 local DateTimeWidget = require("ui/widget/datetimewidget")
                 local date_widget = DateTimeWidget:new{
                     year = curr_year,
+                    year_min = 2000,
+                    year_max = curr_year,
                     month = curr_month,
                     day = curr_day,
                     ok_text = _("Set date"),
@@ -468,6 +705,36 @@ end
 
 
 
+-- Обновляем пути к книгам в базе данных, если они изменились.
+-- Если книги уже нет на устройстве, путь не перезаписывается
+
+function BookStatistics:updateBookPaths()
+    local books = dbutils.getAllBookPaths()
+    local ids = books[1]
+    local titles = books[2]
+    local authors = books[3]
+    local paths = books[4]
+
+    for i = 1, #ids do 
+        local id = ids[i]
+        local title = titles[i]
+        local author = authors[i]
+        local path = paths[i]
+
+        if lfs.attributes(path, "mode") ~= "file" then
+            local new_path = dbutils.getPathByTitleAndAuthors(title, author)
+            if (new_path and new_path ~= path) then 
+                dbutils.setBookPath(id, new_path)
+            end
+        end 
+    end
+
+
+    UIManager:show(InfoMessage:new{text =_("All paths updated"), timeout = 3 })
+
+end
+
+
 
 
 
@@ -553,11 +820,34 @@ end
 
 -- Показать список книг
 
+
 function BookStatistics:onShowBookList()
 
-    local month_kv
+    local ignored_folders = self.settings.ignored_folders
+    local columns = dbutils.getBookCompleteColumns(ignored_folders)
+    local ignored = false
+    self:generateBookList(columns, ignored)
+end
 
-    local columns = dbutils.getBookCompleteColumns()
+function BookStatistics:onShowBookListIgnored()
+    local ignored_folders = self.settings.ignored_folders
+    local columns = dbutils.getBookCompleteColumnsIgnored(ignored_folders)
+    local ignored = true
+    self:generateBookList(columns, ignored)
+end
+
+
+
+function BookStatistics:updateBookList(ignored)
+    if (ignored) then
+        self:onShowBookList()
+    else
+        self:onShowBookList()
+    end
+end
+
+function BookStatistics:generateBookList(columns, ignored)
+    local month_kv
 
     local ids = columns[1]
     local read_counts = columns[2]
@@ -589,7 +879,48 @@ function BookStatistics:onShowBookList()
                 text = book["path"],
                 avoid_text_truncation = true,
                 menu_style = true,
-                callback = function() return end,
+                callback = function()
+
+                    local old_path = book["path"]
+                    local id = book["id"]
+
+                    local function editCallback(new_path)
+                        dbutils.setBookPath(id, new_path)
+                        UIManager:close(self.kv)
+                        self:updateBookList(ignored)
+                    end
+
+                    local path_input
+                    path_input = InputDialog:new{
+                        title =  _("Edit saved book path"),
+                        input = old_path,
+                        buttons = {{
+                            {
+                                text = _("Cancel"),
+                                id = "close",
+                                callback = function()
+                                    UIManager:close(path_input)
+                                end,
+                            },
+                            {
+                                text = _("Save"),
+                                callback = function()
+                                    local new_path = path_input:getInputText()
+                                    if new_path == "" or new_path == old_path then return end
+                                    UIManager:close(path_input)
+                                    editCallback(new_path)
+                                end,
+                            },
+                        }},
+                    }
+                    UIManager:show(path_input)
+                    path_input:onShowKeyboard()
+
+
+
+
+                    
+                end,
                 hold_callback = function() return true end,
             }},
 
@@ -636,6 +967,8 @@ function BookStatistics:onShowBookList()
                     local DateTimeWidget = require("ui/widget/datetimewidget")
                     local date_widget = DateTimeWidget:new{
                         year = curr_year,
+                        year_min = 2000,
+                        year_max = curr_year,
                         month = curr_month,
                         day = curr_day,
                         ok_text = _("Set date"),
@@ -646,7 +979,7 @@ function BookStatistics:onShowBookList()
                             dbutils.updateCompletionDateForSelectedSession(timestamp, book)
                             year = os.date("%Y", timestamp)
                             UIManager:close(self.kv)
-                            self:onShowBookList()
+                            self:updateBookList(ignored)
                             onSelectYear(year)
 
                         end
@@ -673,6 +1006,8 @@ function BookStatistics:onShowBookList()
                 local DateTimeWidget = require("ui/widget/datetimewidget")
                 local date_widget = DateTimeWidget:new{
                     year = curr_year,
+                    year_min = 2000,
+                    year_max = curr_year,
                     month = curr_month,
                     day = curr_day,
                     ok_text = _("Set date"),
@@ -683,7 +1018,7 @@ function BookStatistics:onShowBookList()
                         dbutils.updateLastSessionCompletionDate(timestamp, book)
                         year = os.date("%Y", timestamp)
                         UIManager:close(self.kv)
-                        self:onShowBookList()
+                        self:updateBookList(ignored)
                         onSelectYear(year)
 
                     end
@@ -715,7 +1050,7 @@ function BookStatistics:onShowBookList()
                         dbutils.deleteLastCompletionMark(book)
                         self:setBookUnread(book.path)
                         UIManager:close(self.kv)
-                        self:onShowBookList()
+                        self:updateBookList(ignored)
                     end
                 })
                 UIManager:close(button_dialog)  
@@ -767,7 +1102,7 @@ function BookStatistics:onShowBookList()
                             dbutils.removeLastBookReading(book)
                             --numOfSessions = numOfSessions - 1
                             UIManager:close(self.kv)
-                            self:onShowBookList()
+                            self:updateBookList(ignored)
                         end
                     })
                     UIManager:close(button_dialog)
@@ -775,6 +1110,10 @@ function BookStatistics:onShowBookList()
                 hold_callback = function() return true end,
             }})
         end
+
+
+
+        
 
         
         
