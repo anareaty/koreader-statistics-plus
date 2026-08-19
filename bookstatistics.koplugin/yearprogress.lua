@@ -35,6 +35,7 @@ local db_location = DataStorage:getSettingsDir() .. "/bookstatistics.sqlite3"
 
 local LINE_COLOR = Blitbuffer.COLOR_GRAY_9
 local BG_COLOR = Blitbuffer.COLOR_LIGHT_GRAY
+local DEFAULT_YEARLY_BOOK_GOAL = 20
 
 -- Oh, hey, this one actually *is* an InputContainer!
 local YearProgress = InputContainer:extend{
@@ -377,6 +378,17 @@ end
 
 
 
+function YearProgress:refreshCurrentYear()
+    UIManager:close(self)
+    UIManager:show(self:new{
+        year = self.year,
+        ignored_folders = self.ignored_folders
+    })
+    return true
+end
+
+
+
 
 
 
@@ -461,6 +473,8 @@ function YearProgress:genSummaryYear(width)
 
 
 
+   
+
     local total_group = HorizontalGroup:new{
         align = "center",
         CenterContainer:new{
@@ -511,12 +525,67 @@ function YearProgress:genSummaryYear(width)
         },
     }
 
+
+
+
+
+    local function changeYearlyGoal()
+        local goal = self.yearlyStats.goal
+        local year = self.year
+        local SpinWidget = require("ui/widget/spinwidget")
+        UIManager:show(SpinWidget:new{
+            value = goal,
+            value_min = 1,
+            value_max = 300,
+            default_value  = DEFAULT_YEARLY_BOOK_GOAL,
+            ok_text = _("Set"),
+            title_text =  _("Yearly goal"),
+            info_text = _("Set how many books you want to read this year."),
+            callback = function(spin)
+                goal = spin.value
+                dbutils.setYearlyGoal(year, goal)
+                self:refreshCurrentYear()
+            end,
+        })
+    end
+
+
+    local year_goal_container = InputContainer:new{
+        dimen = Geom:new{ w = tile_width, h = tile_height },
+        align = "center",
+        vertical_align = "center",
+        TextWidget:new{
+            text = tostring(self.yearlyStats.goal),
+            face = self.medium_font_face,
+        },
+    }
+
+
+    year_goal_container.ges_events = {
+        TapYearGoal = {
+            GestureRange:new{
+                ges   = "tap",
+                range = function() return year_goal_container.dimen end,
+            },
+        }
+    }
+
+    
+
+    function year_goal_container:onTapYearGoal()
+        changeYearlyGoal()
+        return true
+    end
+
+
+
+
+
+
+
+
     local data_group = HorizontalGroup:new{
         align = "center",
-
-
-
-
 
         CenterContainer:new{
             dimen = Geom:new{ w = tile_width, h = tile_height },
@@ -525,14 +594,7 @@ function YearProgress:genSummaryYear(width)
                 face = self.medium_font_face,
             },
         },
-        CenterContainer:new{
-            dimen = Geom:new{ w = tile_width, h = tile_height },
-            TextWidget:new{
-                text = tostring(self.yearlyStats.goal),
-                face = self.medium_font_face,
-            },
-        },
-
+        year_goal_container,
         CenterContainer:new{
             dimen = Geom:new{ w = tile_width, h = tile_height },
             TextWidget:new{
